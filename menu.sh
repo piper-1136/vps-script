@@ -99,6 +99,7 @@ get_desc() {
     local name="$1"
     case "$name" in
         add-swap.sh)         echo "创建虚拟内存(Swap)";;
+        add_sshkey.sh)       echo "启用 SSH 密钥登录";;
         bbr.sh)              echo "启用 TCP BBR 加速";;
         docker-bash.sh)      echo "进入 Docker 容器终端";;
         docker-port-safe.sh) echo "Docker 端口安全处理";;
