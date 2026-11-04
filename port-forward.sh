@@ -145,7 +145,9 @@ list_rules() {
     touch "$CONF"
     echo
     echo "====== 当前端口转发 ======"
-    if [ ! -s "$CONF" ]; then
+    local -a RULES
+    mapfile -t RULES < <(grep -vE '^\s*(#|$)' "$CONF")
+    if [ ${#RULES[@]} -eq 0 ]; then
         echo "(无)"
     else
         printf "%-4s %-6s %-8s %s\n" "编号" "协议" "本机端口" "目标"
@@ -154,7 +156,7 @@ list_rules() {
             [ -z "${proto:-}" ] && continue
             n=$((n+1))
             printf "%-6s %-6s %-10s %s:%s\n" "$n" "$proto" "$src" "$ip" "$dport"
-        done < "$CONF"
+        done < <(printf '%s\n' "${RULES[@]}")
     fi
     echo
     echo "--- nat/PF_PRE 命中计数（pkts 增长说明有流量进来）---"
@@ -232,10 +234,11 @@ del_rule() {   # 编号（可为空则交互）
         return 1
     fi
 
-    local target="${LINES[$((NUM-1))]}" tmp
+    local target="${LINES[$((NUM-1))]}" line_no tmp
+    # 在配置文件里找第几行实际物理行号（过滤空行/注释后的目标）
+    line_no=$(grep -nE '^\s*[^#\s]' "$CONF" | sed -n "${NUM}p" | cut -d: -f1)
     tmp=$(mktemp)
-    grep -vxF -- "$target" "$CONF" > "$tmp"
-    cat "$tmp" > "$CONF"
+    [ -n "$line_no" ] && sed "${line_no}d" "$CONF" > "$tmp" && cat "$tmp" > "$CONF"
     rm -f "$tmp"
 
     apply_rules
