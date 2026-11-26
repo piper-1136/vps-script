@@ -1,56 +1,194 @@
 #!/usr/bin/env bash
-# 最小影响启用 TCP BBR：只设置拥塞控制算法，不改 qdisc、不改现有配置文件
-# 用法:  sudo bash enable-bbr-min.sh              # 启用
-#        sudo bash enable-bbr-min.sh --uninstall  # 回滚
+# enable-bbr.sh —— 开启 BBR 并根据机器配置（内存 / CPU / 网卡速率）自动调优
+# 用法:
+#   sudo ./enable-bbr.sh               # 应用
+#   sudo ./enable-bbr.sh --dry-run     # 只显示将要写入的配置
+#   sudo ./enable-bbr.sh --uninstall   # 回滚
+#   环境变量: RTT_MS=150 BW_MBPS=1000 可手动覆盖估算值
+
 set -euo pipefail
 
-CONF="/etc/sysctl.d/99-bbr.conf"
-MOD="/etc/modules-load.d/bbr.conf"
+CONF=/etc/sysctl.d/99-bbr-tuning.conf
+BACKUP=/var/backups/bbr-tuning.orig.conf
+DRY=0
 
-die() { echo "[x] $*" >&2; exit 1; }
+log()  { printf '\033[32m[+]\033[0m %s\n' "$*"; }
+warn() { printf '\033[33m[!]\033[0m %s\n' "$*"; }
+die()  { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 
-[[ $EUID -eq 0 ]] || die "请使用 root 运行"
+for a in "$@"; do
+  case "$a" in
+    --dry-run)   DRY=1 ;;
+    --uninstall) UNINSTALL=1 ;;
+    -h|--help)   sed -n '2,8p' "$0"; exit 0 ;;
+    *) die "未知参数: $a" ;;
+  esac
+done
 
-if [[ "${1:-}" == "--uninstall" ]]; then
-    rm -f "$CONF" "$MOD"
-    [[ "$(sysctl -n net.ipv4.tcp_congestion_control)" == "bbr" ]] && sysctl -qw net.ipv4.tcp_congestion_control=cubic
-    echo "[+] 已回滚，拥塞控制切回 cubic"
-    exit 0
+[[ $EUID -eq 0 || $DRY -eq 1 ]] || die "请使用 root 运行 (sudo)"
+
+# ---------- 回滚 ----------
+if [[ "${UNINSTALL:-0}" == 1 ]]; then
+  rm -f "$CONF" /etc/modules-load.d/bbr.conf
+  if [[ -f $BACKUP ]]; then
+    log "恢复原始值:"
+    while IFS='=' read -r k v; do
+      [[ -n $k ]] && sysctl -w "$k=$v" >/dev/null 2>&1 && echo "    $k=$v" || true
+    done < "$BACKUP"
+  fi
+  log "已卸载。部分参数可能需重启才能完全恢复。"
+  exit 0
 fi
 
-kver="$(uname -r | cut -d- -f1)"
-ver_ge() { [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" == "$1" ]]; }  # $2 >= $1
+# ---------- 环境检查 ----------
+kver=$(uname -r | cut -d- -f1)
+major=${kver%%.*}; rest=${kver#*.}; minor=${rest%%.*}
+if (( major < 4 || (major == 4 && minor < 9) )); then
+  die "内核 $kver 过低，BBR 需要 >= 4.9"
+fi
 
-ver_ge 4.9 "$kver" || die "内核 $kver 过低，BBR 需要 >= 4.9"
+virt=$(systemd-detect-virt 2>/dev/null || echo none)
+case "$virt" in
+  openvz|lxc|lxc-libvirt|docker|podman)
+    warn "检测到容器环境 ($virt)：拥塞控制算法由宿主机内核决定，在容器内多半无法修改。" ;;
+esac
 
-modprobe tcp_bbr 2>/dev/null || true
+if ! grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+  modprobe tcp_bbr 2>/dev/null || true
+fi
 grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control \
-    || die "内核不支持 bbr (可用: $(cat /proc/sys/net/ipv4/tcp_available_congestion_control))"
+  || die "内核不支持 BBR（未编译 tcp_bbr 模块）"
 
-if [[ "$(sysctl -n net.ipv4.tcp_congestion_control)" == "bbr" && -f "$CONF" ]]; then
-    echo "[+] BBR 已启用，无需改动"; exit 0
+# ---------- 硬件探测 ----------
+mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)
+mem_mb=$((mem_kb / 1024))
+cpus=$(nproc)
+
+# 默认路由网卡及其速率
+dev=$(ip -o route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -1)
+speed=""
+if [[ -n $dev && -r /sys/class/net/$dev/speed ]]; then
+  speed=$(cat "/sys/class/net/$dev/speed" 2>/dev/null || true)
+fi
+# 虚拟网卡常返回 -1 或读不到，默认按 1000Mbps 估算
+if ! [[ $speed =~ ^[0-9]+$ ]] || (( speed <= 0 )); then speed=1000; fi
+
+BW_MBPS=${BW_MBPS:-$speed}
+RTT_MS=${RTT_MS:-100}   # 按跨洋/跨省较远链路的 RTT 估算，可覆盖
+
+log "内存: ${mem_mb}MB | CPU: ${cpus} 核 | 网卡: ${dev:-unknown} | 带宽估算: ${BW_MBPS}Mbps | RTT 估算: ${RTT_MS}ms | 虚拟化: $virt"
+
+# ---------- 参数计算 ----------
+# 1) 缓冲区上限 = BDP（带宽×RTT）×2，下限 4MB，上限 128MB，且不超过内存的 1/32
+bdp=$(( BW_MBPS * 1000000 / 8 * RTT_MS / 1000 ))
+buf=$(( bdp * 2 ))
+cap_mem=$(( mem_kb * 1024 / 32 ))
+(( buf > cap_mem )) && buf=$cap_mem
+(( buf < 4194304 ))   && buf=4194304
+(( buf > 134217728 )) && buf=134217728
+
+# 2) 连接队列 / 网卡 backlog 按内存与带宽分档
+if   (( mem_mb <= 1024 )); then somaxconn=4096
+elif (( mem_mb <= 4096 )); then somaxconn=8192
+elif (( mem_mb <= 16384 )); then somaxconn=16384
+else somaxconn=32768; fi
+
+if   (( BW_MBPS >= 10000 )); then backlog=50000
+elif (( BW_MBPS >= 1000 ));  then backlog=16384
+else backlog=5000; fi
+
+# 3) 文件句柄、端口范围
+if   (( mem_mb <= 1024 )); then filemax=262144
+elif (( mem_mb <= 8192 )); then filemax=1048576
+else filemax=2097152; fi
+
+# 4) tw_bucket 按内存
+tw=$(( mem_mb * 128 ))
+(( tw < 16384 )) && tw=16384
+(( tw > 1048576 )) && tw=1048576
+
+# 内核是否支持各项（缺失的键自动跳过）
+declare -A P=(
+  [net.core.default_qdisc]=fq
+  [net.ipv4.tcp_congestion_control]=bbr
+  [net.core.rmem_max]=$buf
+  [net.core.wmem_max]=$buf
+  [net.ipv4.tcp_rmem]="4096 131072 $buf"
+  [net.ipv4.tcp_wmem]="4096 65536 $buf"
+  [net.core.somaxconn]=$somaxconn
+  [net.ipv4.tcp_max_syn_backlog]=$somaxconn
+  [net.core.netdev_max_backlog]=$backlog
+  [net.ipv4.tcp_fastopen]=3
+  [net.ipv4.tcp_slow_start_after_idle]=0
+  [net.ipv4.tcp_mtu_probing]=1
+  [net.ipv4.tcp_notsent_lowat]=131072
+  [net.ipv4.tcp_tw_reuse]=1
+  [net.ipv4.tcp_max_tw_buckets]=$tw
+  [net.ipv4.tcp_fin_timeout]=15
+  [net.ipv4.ip_local_port_range]="10240 65535"
+  [fs.file-max]=$filemax
+)
+
+# 固定顺序输出
+ORDER=(
+  net.core.default_qdisc net.ipv4.tcp_congestion_control
+  net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem
+  net.core.somaxconn net.ipv4.tcp_max_syn_backlog net.core.netdev_max_backlog
+  net.ipv4.tcp_fastopen net.ipv4.tcp_slow_start_after_idle net.ipv4.tcp_mtu_probing
+  net.ipv4.tcp_notsent_lowat net.ipv4.tcp_tw_reuse net.ipv4.tcp_max_tw_buckets
+  net.ipv4.tcp_fin_timeout net.ipv4.ip_local_port_range fs.file-max
+)
+
+content="# Generated by enable-bbr.sh on $(date -Is)
+# mem=${mem_mb}MB cpu=${cpus} bw=${BW_MBPS}Mbps rtt=${RTT_MS}ms
+"
+for k in "${ORDER[@]}"; do
+  path=/proc/sys/${k//.//}
+  if [[ -e $path ]]; then
+    content+="$k = ${P[$k]}"$'\n'
+  else
+    warn "内核不支持 $k，已跳过"
+  fi
+done
+
+if (( DRY )); then
+  echo "------ 将写入 $CONF ------"
+  echo "$content"
+  exit 0
 fi
 
-{
-    echo "# Managed by enable-bbr-min.sh"
-    echo "net.ipv4.tcp_congestion_control = bbr"
-    # 内核 4.13+ 的 BBR 自带 pacing，无需 fq；仅老内核才需要
-    if ! ver_ge 4.13 "$kver"; then
-        echo "net.core.default_qdisc = fq"
-    fi
-} > "$CONF"
-
-# 仅当 tcp_bbr 是可加载模块时，才写开机加载项
-if lsmod | grep -q '^tcp_bbr'; then
-    echo "tcp_bbr" > "$MOD"
+# ---------- 备份原值（只备份一次） ----------
+if [[ ! -f $BACKUP ]]; then
+  mkdir -p "$(dirname "$BACKUP")"
+  : > "$BACKUP"
+  for k in "${ORDER[@]}"; do
+    [[ -e /proc/sys/${k//.//} ]] && echo "$k=$(sysctl -n "$k" | tr '\t' ' ')" >> "$BACKUP"
+  done
+  log "原始参数已备份到 $BACKUP"
 fi
 
-sysctl -qp "$CONF"
+# ---------- 写入并生效 ----------
+echo "tcp_bbr" > /etc/modules-load.d/bbr.conf
+printf '%s' "$content" > "$CONF"
+sysctl -p "$CONF" >/dev/null || sysctl --system >/dev/null
 
-[[ "$(sysctl -n net.ipv4.tcp_congestion_control)" == "bbr" ]] || die "设置未生效"
-echo "[+] BBR 已启用 (新建连接生效，已有连接不受影响)"
-
-# 只提示，不修改
-if grep -qsE '^\s*net\.ipv4\.tcp_congestion_control' /etc/sysctl.conf; then
-    echo "[!] /etc/sysctl.conf 里也设置了 tcp_congestion_control，重启后可能覆盖本配置，请自行检查"
+# 已存在的网卡 qdisc 不会随 default_qdisc 变化，这里尽量就地切换到 fq
+if command -v tc >/dev/null 2>&1 && [[ -n $dev ]]; then
+  if tc qdisc show dev "$dev" | grep -q 'qdisc mq '; then
+    # 多队列网卡：替换每个子队列，保留 mq 根
+    tc qdisc show dev "$dev" | sed -n 's/.*parent \(:[0-9a-fA-F]*\).*/\1/p' | sort -u | while read -r p; do
+      tc qdisc replace dev "$dev" parent "$p" fq 2>/dev/null || true
+    done
+  elif ! tc qdisc show dev "$dev" | grep -q 'qdisc fq '; then
+    tc qdisc replace dev "$dev" root fq 2>/dev/null || warn "无法就地切换 $dev 的 qdisc，重启后生效"
+  fi
 fi
+
+# ---------- 验证 ----------
+cc=$(sysctl -n net.ipv4.tcp_congestion_control)
+qd=$(sysctl -n net.core.default_qdisc)
+echo
+log "拥塞控制: $cc | 默认队列: $qd"
+log "lsmod | grep bbr: $(lsmod | awk '/^tcp_bbr/{print "tcp_bbr loaded"}')"
+[[ $cc == bbr ]] && log "BBR 已启用 ✅" || warn "BBR 未生效，请检查虚拟化环境或内核"
+echo "    缓冲区上限: $((buf/1024/1024))MB | somaxconn: $somaxconn | netdev_max_backlog: $backlog"
