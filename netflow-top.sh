@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # ============================================================
-# 进程网络连接分析 (默认分析 xray)
-# 使用 lsof 获取指定 PID 的网络连接
+# 进程网络连接分析 (默认分析 xray 和 sing-box)
+# 使用 ss(优先) 或 lsof 获取指定 PID 的网络连接
 # 结合 iftop 采样流量, 只显示流量在跑(超过阈值)的 IP
 # 并对这些 IP 标记归属地+组织(中国电信/Cloudflare/Amazon等)
-# 依赖: lsof, curl; 流量过滤需要 iftop (需root)
+# 依赖: ss 或 lsof, curl; 流量过滤需要 iftop (需root)
 # ============================================================
 
 RED='\033[31m'
@@ -15,7 +15,7 @@ BOLD='\033[1m'
 RESET='\033[0m'
 
 CACHE_DIR="/tmp/geoip_cache"
-PROC_NAME="xray"
+PROC_NAME="xray sing-box"   # 支持多个进程名(空格分隔), 默认 xray 和 sing-box
 TOP=20               # 显示连接数最多的前N个IP
 SAMPLESEC=5          # iftop 采样秒数
 MIN_KB=1            # 流量阈值(KB), 低于此值的IP不显示
@@ -52,14 +52,16 @@ check_curl() {
     }
 }
 
-# ---------- 找到进程 PID ----------
+# ---------- 找到进程 PID (支持多个进程名, 空格分隔) ----------
 find_pid() {
-    local pids
-    pids=$(pgrep -x "$PROC_NAME" 2>/dev/null)
-    [ -z "$pids" ] && pids=$(pgrep -f "$PROC_NAME" 2>/dev/null)
-    # 排除脚本自身
-    pids=$(echo "$pids" | grep -v "^$$\$" )
-    echo "$pids" | tr '\n' ' '
+    local name pids all=""
+    for name in $PROC_NAME; do
+        pids=$(pgrep -x "$name" 2>/dev/null)
+        [ -z "$pids" ] && pids=$(pgrep -f "$name" 2>/dev/null)
+        [ -n "$pids" ] && all="$all $pids"
+    done
+    # 去重、排除脚本自身
+    echo "$all" | tr ' ' '\n' | grep -v "^$$\$" | grep -v '^$' | sort -u | tr '\n' ' '
 }
 
 # 判断是否为内网/保留地址
@@ -211,10 +213,10 @@ while [ $# -gt 0 ]; do
             cat <<EOF
 用法: $0 [选项]
 
-默认分析 xray 进程, 显示流量在跑(超过阈值)的IP并标归属地/组织
+默认分析 xray 和 sing-box 进程, 显示流量在跑(超过阈值)的IP并标归属地/组织
 
 选项:
-  -p, --process <名>  指定进程名 (默认 xray)
+  -p, --process <名>  指定进程名, 多个用空格分隔 (默认 "xray sing-box")
   -t <秒>             iftop 采样秒数 (默认 $SAMPLESEC)
   -k <KB>             流量过滤阈值KB, 低于此值不显示 (默认 $MIN_KB)
   -n <数量>           显示前N个IP (默认 $TOP)
@@ -235,8 +237,10 @@ PIDS=$(find_pid)
 if [ -z "$PIDS" ]; then
     echo -e "${RED}未找到进程: $PROC_NAME${RESET}"
     # 尝试列出相似进程
-    echo -e "${YELLOW}当前含'$PROC_NAME'的进程:${RESET}"
-    pgrep -af "$PROC_NAME" 2>/dev/null | head || echo "   无"
+    for pn in $PROC_NAME; do
+        echo -e "${YELLOW}当前含'$pn'的进程:${RESET}"
+        pgrep -af "$pn" 2>/dev/null | head || echo "   无"
+    done
     exit 1
 fi
 

@@ -27,7 +27,7 @@ bash <(curl -fsSL https://o-o.men/https://raw.githubusercontent.com/piper-1136/v
 | `docker-bash.sh` | 按关键字匹配运行中的 Docker 容器并进入其终端（自动检测 bash / sh） |
 | `docker-port-safe.sh` | 将 docker-compose 中的端口绑定改为 `127.0.0.1`，避免向公网暴露（自动备份为 `*.bak`） |
 | `ip-blacklist.sh` | IP / IP 段黑名单管理：添加 / 查看 / 移除（基于 iptables，需 root） |
-| `netflow-top.sh` | 查看指定进程的网络连接与每 IP 网速（基于 lsof + iftop） |
+| `netflow-top.sh` | 查看指定进程的网络连接与每 IP 网速，默认支持 xray 与 sing-box（基于 ss/lsof + iftop） |
 | `port-forward.sh` | iptables 端口转发管理：添加 / 查看 / 删除转发规则（TCP+UDP，需 root） |
 | `menu.sh` | 入口菜单脚本，扫描并列出仓库内所有 `.sh` 脚本 |
 
