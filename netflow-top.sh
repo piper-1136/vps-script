@@ -30,11 +30,11 @@ get_local_ip() {
 
 # ---------- 基础工具 ----------
 check_lsof() {
-    command -v lsof >/dev/null 2>&1 || {
-        echo -e "${RED}未找到 lsof，请先安装: ${YELLOW}apt install lsof${RESET} 或 ${YELLOW}yum install lsof${RESET}"
+    if ! command -v ss >/dev/null 2>&1 && ! command -v lsof >/dev/null 2>&1; then
+        echo -e "${RED}未找到 ss 或 lsof，无法获取连接. 安装: ${YELLOW}apt install iproute2 lsof${RESET} 或 ${YELLOW}yum install iproute lsof${RESET}"
         exit 1
-    }
-    [ "$(id -u)" = "0" ] || echo -e "${YELLOW}提示: 非root运行，lsof 可能看不到其他用户进程的连接，建议 sudo $0${RESET}"
+    fi
+    [ "$(id -u)" = "0" ] || echo -e "${YELLOW}提示: 非root运行，可能看不到其他用户进程的连接，建议 sudo $0${RESET}"
 }
 
 check_iftop() {
@@ -112,26 +112,47 @@ query_geo() {
     fi
 }
 
-# ---------- 获取进程的所有连接 (lsof) ----------
+# ---------- 获取进程的所有连接 ----------
 # 每行输出: peerIp|状态
+# 优先用 ss(更稳健, 不依赖 lsof 输出格式), 无 ss 时退回 lsof
 get_pid_connections() {
     local pid="$1"
-    # lsof: -n不解析主机名 -P不解析端口 -i网络文件 -a AND
+    if command -v ss >/dev/null 2>&1; then
+        # ss -tnp 每行含 users:(("xray",pid=123,fd=1)) 和对端 IP
+        ss -tnp 2>/dev/null | while IFS= read -r line; do
+            case "$line" in
+                *"pid=$pid,"*|*"pid=$pid)"*)
+                    local peer state
+                    # 对端地址是第 5 列 (State Recv-Q Send-Q Local Peer)
+                    peer=$(printf '%s\n' "$line" | awk '{print $5}')
+                    # IPv4: ip:port ; IPv6: [addr]:port
+                    case "$peer" in
+                        \[*\]:*) peer=$(printf '%s' "$peer" | sed 's/^\[//; s/\]:[0-9]*$//');;
+                        *:*)     peer=${peer%:*};;
+                    esac
+                    [ -z "$peer" ] && continue
+                    is_private_ip "$peer" && continue
+                    state=$(printf '%s\n' "$line" | awk '{print $1}')
+                    echo "$peer|$state"
+                    ;;
+            esac
+        done
+        return
+    fi
+
+    # 兜底: lsof
     lsof -nP -a -p "$pid" -i 2>/dev/null \
         | tail -n +2 \
         | while IFS= read -r line; do
               case "$line" in
                   *'->'*)
-                      # 提取 本地IP:端口->对端IP:端口 形态; 兼容IPv4/IPv6
                       local conn peer state
-                      # 从行中提取 NAME: IP->IP 段
                       conn=$(echo "$line" | grep -oE '[0-9.]+:[0-9]+->[0-9.]+:[0-9]+' | head -1)
                       [ -z "$conn" ] && continue
                       peer=${conn#*->}
-                      peer=${peer%:*}           # 去掉端口
+                      peer=${peer%:*}
                       state=$(echo "$line" | sed -n 's/.*(\([^)]*\)).*/\1/p')
                       [ -z "$peer" ] && continue
-                      # 排除内网/回环对端
                       is_private_ip "$peer" && continue
                       echo "$peer|$state"
                       ;;
