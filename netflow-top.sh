@@ -38,11 +38,35 @@ check_lsof() {
 }
 
 check_iftop() {
-    command -v iftop >/dev/null 2>&1 || {
-        echo -e "${YELLOW}未安装 iftop，无法按流量过滤(将显示全部连接)${RESET}"
-        echo -e "${YELLOW}安装: ${GREEN}apt install iftop${RESET} 或 ${GREEN}yum install iftop${RESET}"
+    command -v iftop >/dev/null 2>&1 && return 0
+
+    echo -e "${YELLOW}未安装 iftop，正在尝试自动安装...${RESET}"
+    if [ "$(id -u)" != "0" ]; then
+        echo -e "${YELLOW}非root，无法自动安装 iftop。请用 sudo 运行或手动安装: apt install iftop / yum install iftop${RESET}"
         return 1
-    }
+    fi
+
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get update >/dev/null 2>&1
+        apt-get install -y iftop >/dev/null 2>&1
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y iftop >/dev/null 2>&1
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y iftop >/dev/null 2>&1
+    elif command -v apk >/dev/null 2>&1; then
+        apk add iftop >/dev/null 2>&1
+    else
+        echo -e "${YELLOW}无法自动安装 iftop（未识别包管理器），请手动安装${RESET}"
+        return 1
+    fi
+
+    if command -v iftop >/dev/null 2>&1; then
+        echo -e "${GREEN}iftop 安装成功${RESET}"
+        return 0
+    else
+        echo -e "${YELLOW}iftop 自动安装失败，将显示全部连接（无网速列）${RESET}"
+        return 1
+    fi
 }
 
 check_curl() {
@@ -264,7 +288,7 @@ awk -F'|' '{ counts[$1]++ } END { for (ip in counts) print ip, counts[ip] }' "$T
 declare -A TRAFFIC_SPEED
 declare -A TRAFFIC_TOTAL
 HAVE_TRAFFIC=0
-if [ "$WITH_TRAFFIC" = "1" ] && command -v iftop >/dev/null 2>&1; then
+if [ "$WITH_TRAFFIC" = "1" ] && check_iftop; then
     [ "$(id -u)" != "0" ] && echo -e "${YELLOW}非root运行, iftop 采集可能受限, 建议 sudo $0${RESET}"
     echo -e "${CYAN}正在用 iftop 采样 ${SAMPLESEC} 秒, 识别有网速的IP (>=${MIN_KB}KB/s)...${RESET}"
     get_traffic "$SAMPLESEC" > "${TMP}.traf"
@@ -277,7 +301,7 @@ if [ "$WITH_TRAFFIC" = "1" ] && command -v iftop >/dev/null 2>&1; then
     fi
     rm -f "${TMP}.traf"
 elif [ "$WITH_TRAFFIC" = "1" ]; then
-    echo -e "${YELLOW}未安装 iftop, 无法显示每IP网速. 安装: apt install iftop 或 yum install iftop${RESET}"
+    echo -e "${YELLOW}iftop 不可用, 无法显示每IP网速, 仅显示连接信息${RESET}"
 fi
 
 # 归属地查询与展示
